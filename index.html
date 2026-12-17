@@ -240,13 +240,22 @@
 </div>
 
 <script>
-const VERSION = 'v2.3';
+const VERSION = 'v2.4';
 const TOPIC   = 'lavastoviglie-ste-8ngizkhq';   // stesso nome da mettere nell'app ntfy
 const NTFY    = 'https://ntfy.sh';
 const STATE_TOPIC = TOPIC + '-stato';         // canale "muto" solo per sincronizzare le pagine (nessuna notifica)
 
+// ntfy.sh blocca gli invii fatti direttamente dal browser: passano dallo script Google (relay)
+async function ntfyWrite(ops){            // ops: [{m:'POST'|'GET', p:'/topic/...', b:'testo'}]
+  const r = await fetch(`${SHEET_API}?${new URLSearchParams({action:'ntfy', ops:JSON.stringify(ops)})}`);
+  const j = await r.json();
+  if (!j.ok) throw new Error(j.error || 'relay');
+  return j.res;                            // codici HTTP, uno per operazione
+}
+const ntfyPost = (path, body) => ({m:'POST', p:path, b:body});
+const ntfyDel  = seq => ({m:'GET', p:`/${TOPIC}/${seq}/delete`});
 function publishState(obj){
-  fetch(`${NTFY}/${STATE_TOPIC}`, {method:'POST', body:JSON.stringify(obj)}).catch(()=>{});
+  ntfyWrite([ntfyPost(`/${STATE_TOPIC}`, JSON.stringify(obj))]).catch(()=>{});
 }
 
 // Programmi dal libretto (minuti)
@@ -380,18 +389,15 @@ async function startProg(p){
   });
   const msg = `Lavastoviglie pronta da svuotare (programma ${p.n} ${p.t}, avviato alle ${hhmm(start)})`;
   try{
-    let r = await fetch(`${NTFY}/${TOPIC}/${seq}?${q}`, {method:'POST', body:msg});
-    if (r.status === 429){                         // troppe richieste: aspetta e riprova
-      toast('⏳ Server occupato, riprovo tra qualche secondo…');
-      await new Promise(ok => setTimeout(ok, 6000));
-      r = await fetch(`${NTFY}/${TOPIC}/${seq}?${q}`, {method:'POST', body:msg});
-    }
-    if (!r.ok) throw new Error('HTTP '+r.status);
+    toast('⏳ Avvio in corso…');
+    const res = await ntfyWrite([
+      ntfyPost(`/${TOPIC}/${seq}?${q}`, msg),                                   // notifica di fine
+      ntfyPost(`/${TOPIC}/${seq}-avvio?${new URLSearchParams({title:`▶️ ${p.n} ${p.t} avviato`, tags:'arrow_forward', priority:'3', delay:'1m'})}`,
+               `Fine prevista alle ${hhmm(endSec*1000)}. Avviato dall'app.`),      // conferma dopo 1 minuto
+      ntfyPost(`/${STATE_TOPIC}`, JSON.stringify({a:'start', k:p.k, start, end:endSec*1000, seq}))  // sincronizzazione
+    ]);
+    if (res[0] !== 200) throw new Error('HTTP '+res[0]);
     setState({k:p.k, start, end:endSec*1000, seq});
-    publishState({a:'start', k:p.k, start, end:endSec*1000, seq});
-    // conferma avvio dopo 1 minuto (se annulli prima, non arriva)
-    fetch(`${NTFY}/${TOPIC}/${seq}-avvio?${new URLSearchParams({title:`▶️ ${p.n} ${p.t} avviato`, tags:'arrow_forward', priority:'3', delay:'1m'})}`,
-          {method:'POST', body:`Fine prevista alle ${hhmm(endSec*1000)}. Avviato dall'app.`}).catch(()=>{});
     logStart(p, start, endSec*1000, seq);
     toast(`✅ Avviata! Notifica alle ${hhmm(endSec*1000)}`);
   }catch(e){
@@ -414,10 +420,9 @@ $('bCancel').onclick = async () => {
   clearTimeout(armTimer); b.classList.remove('armed'); b.textContent='✖ Annulla';
   if (!state) return;
   try{
-    fetch(`${NTFY}/${TOPIC}/${state.seq}-avvio/delete`).catch(()=>{});   // via anche la conferma di avvio
-    const r = await fetch(`${NTFY}/${TOPIC}/${state.seq}/delete`);
-    if (!r.ok) throw new Error('HTTP '+r.status);
-    publishState({a:'cancel', seq:state.seq});
+    const res = await ntfyWrite([ntfyDel(state.seq), ntfyDel(`${state.seq}-avvio`),
+                                 ntfyPost(`/${STATE_TOPIC}`, JSON.stringify({a:'cancel', seq:state.seq}))]);
+    if (res[0] !== 200) throw new Error('HTTP '+res[0]);
     api({action:'cancel', seq:state.seq}).catch(()=>{});
     clearState(true);
     toast('🗑️ Annullata: nessuna notifica partirà');
@@ -431,8 +436,8 @@ $('bDone').onclick = () => { if (state) publishState({a:'done', seq:state.seq});
 $('bTest').onclick = async () => {
   try{
     const q = new URLSearchParams({title:'Prova lavastoviglie 🔔', tags:'bell'});
-    const r = await fetch(`${NTFY}/${TOPIC}?${q}`, {method:'POST', body:'Se leggi questo, le notifiche funzionano!'});
-    if (!r.ok) throw new Error();
+    const res = await ntfyWrite([ntfyPost(`/${TOPIC}?${q}`, 'Se leggi questo, le notifiche funzionano!')]);
+    if (res[0] !== 200) throw new Error();
     toast('🔔 Inviata! Dovrebbe arrivare su tutti i telefoni');
   }catch(e){ toast('⚠️ Invio fallito', true); }
 };
@@ -581,7 +586,7 @@ function durOf(p){
 async function markReal(early){
   if (!state) return;
   const now = Date.now(), min = Math.round((now - state.start)/60000);
-  if (early) fetch(`${NTFY}/${TOPIC}/${state.seq}/delete`).catch(()=>{});   // niente notifica in ritardo
+  if (early) ntfyWrite([ntfyDel(state.seq)]).catch(()=>{});   // niente notifica in ritardo
   publishState({a:'end', seq:state.seq, end: early ? now : state.end});
   setState(Object.assign({}, state, early ? {end:now, real:true} : {real:true}));
   try{ await api({action:'real', seq:state.seq, min}); toast(`⏱️ Durata reale salvata: ${durTxt(min)}`); }
@@ -656,7 +661,7 @@ async function logStart(p, start, end, seq){
     const left = pillsLeft(a);
     if (!p.test && left !== null && left <= (a.soglia||5)){
       const q = new URLSearchParams({title:'💊 Pastiglie quasi finite', tags:'shopping_cart'});
-      fetch(`${NTFY}/${TOPIC}?${q}`, {method:'POST', body: left === 0 ? 'Pastiglie finite: da ricomprare!' : `Restano solo ${left} pastiglie: mettile nella lista della spesa 🛒`}).catch(()=>{});
+      ntfyWrite([ntfyPost(`/${TOPIC}?${q}`, left === 0 ? 'Pastiglie finite: da ricomprare!' : `Restano solo ${left} pastiglie: mettile nella lista della spesa 🛒`)]).catch(()=>{});
     }
     if (!p.test && a.ricariche){
       const due = [];
@@ -665,7 +670,7 @@ async function logStart(p, start, end, seq){
       if (ns !== null && ns >= a.ogniSale) due.push('il sale 🧂');
       if (due.length){
         const q2 = new URLSearchParams({title:'🧂 Controlla la lavastoviglie', tags:'salt'});
-        fetch(`${NTFY}/${TOPIC}?${q2}`, {method:'POST', body:`È ora di controllare ${due.join(' e ')}. Quando ricarichi, tocca "Ricaricato" nell'app.`}).catch(()=>{});
+        ntfyWrite([ntfyPost(`/${TOPIC}?${q2}`, `È ora di controllare ${due.join(' e ')}. Quando ricarichi, tocca "Ricaricato" nell'app.`)]).catch(()=>{});
       }
     }
   }catch(e){}
