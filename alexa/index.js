@@ -1,10 +1,7 @@
-// Skill Alexa "Lavastoviglie di casa" - stessa logica della web app (ntfy + Google Foglio)
+// Skill Alexa "assistente piatti" - stessa logica della web app (tutto sul Google Foglio, niente notifiche)
 const Alexa = require('ask-sdk-core');
 const https = require('https');
 
-const TOPIC = 'lavastoviglie-ste-8ngizkhq';
-const STATE_TOPIC = TOPIC + '-stato';
-const NTFY = 'https://ntfy.sh';
 const SHEET_API = 'https://script.google.com/macros/s/AKfycbzYMdjA9kwTIPMxDNcL3fdRcOh9ksxUvr1hXLUSek8CYRPTK30Txcy8tjCHt_jQR_8m/exec';
 
 const PROGS = {
@@ -49,22 +46,20 @@ function fire(url) {
 }
 const sheetFire = params => fire(`${SHEET_API}?${qs(params)}`);
 const sheet = async params => { try { return JSON.parse((await request(`${SHEET_API}?${qs(params)}`)).text); } catch (e) { return null; } };
-const publishState = obj => request(`${NTFY}/${STATE_TOPIC}`, 'POST', JSON.stringify(obj)).catch(() => {});
-const notify = (title, msg, tags) => request(`${NTFY}/${TOPIC}?${qs({ title, tags })}`, 'POST', msg).catch(() => {});
 
-// ---------- stato attuale (ricostruito dal canale "muto" di ntfy) ----------
-async function currentCycle() {
-  const r = await request(`${NTFY}/${STATE_TOPIC}/json?poll=1&since=12h`);
-  let cur = null;
-  for (const line of r.text.trim().split('\n').filter(Boolean)) {
-    let a; try { a = JSON.parse(JSON.parse(line).message || '{}'); } catch (e) { continue; }
-    if (a.a === 'start') cur = a;
-    else if ((a.a === 'cancel' || a.a === 'done') && cur && cur.seq === a.seq) cur = null;
-    else if (a.a === 'end' && cur && cur.seq === a.seq) cur = Object.assign({}, cur, { end: a.end });
-  }
-  if (cur && Date.now() - cur.end > 3 * 3600000) cur = null;
-  return cur;
+// ---------- lavaggio in corso (letto dal foglio Google) ----------
+function cycleFrom(archive) {
+  if (!archive || !archive.lavaggi) return null;
+  const rows = archive.lavaggi.filter(l => l.stato === 'avviato' && l.t && l.seq);
+  if (!rows.length) return null;
+  const l = rows.reduce((x, y) => (y.t > x.t ? y : x));
+  const p = Object.values(PROGS).find(q => q.n === l.prog);
+  const mins = l.reale > 0 ? l.reale : (+l.min || (p ? p.m : 0));
+  const end = l.t + mins * 60000;
+  if (Date.now() - end > 3 * 3600000) return null;
+  return { seq: l.seq, start: l.t, end, prog: l.prog };
 }
+async function currentCycle() { return cycleFrom(await sheet({ action: 'read' })); }
 
 // ---------- utilità ----------
 function durOf(key, archive) {
@@ -129,7 +124,8 @@ const AvviaHandler = {
     const key = GIRI[Alexa.getIntentName(h.requestEnvelope)] || slotId(h);
     if (!key) return h.responseBuilder.speak(DOMANDA).reprompt(DOMANDA).getResponse();
 
-    const [cur, archive] = await Promise.all([currentCycle().catch(() => null), sheet({ action: 'read' })]);
+    const archive = await sheet({ action: 'read' });
+    const cur = cycleFrom(archive);
     if (cur && cur.end > Date.now()) {
       return h.responseBuilder.speak(`C'è già un lavaggio in corso che finisce ${oraVoce(cur.end)}. Se vuoi, prima dimmi di annullarlo.`).reprompt('Vuoi annullarlo?').getResponse();
     }
@@ -138,17 +134,7 @@ const AvviaHandler = {
     const start = Date.now();
     const endSec = Math.round((start + durOf(key, archive) * 60000) / 1000);
     const seq = `lava-${key}-${endSec}`;
-    const msg = `Lavastoviglie pronta da svuotare (programma ${p.n} ${p.t}, avviato alle ${oraTesto(start)})`;
-    const r = await request(`${NTFY}/${TOPIC}/${seq}?${qs({ title: `🍽️ ${p.n} ${p.t} finito!`, delay: String(endSec), priority: '4', tags: 'tada' })}`, 'POST', msg).catch(() => null);
-    if (!r || r.status >= 300) return h.responseBuilder.speak('Mi dispiace, non riesco a programmare la notifica. Riprova tra poco.').getResponse();
-
-    await Promise.all([
-      publishState({ a: 'start', k: key, start, end: endSec * 1000, seq }),
-      // conferma avvio dopo 1 minuto (se annulli prima, non arriva)
-      request(`${NTFY}/${TOPIC}/${seq}-avvio?${qs({ title: `▶️ ${p.n} ${p.t} avviato`, tags: 'arrow_forward', priority: '3', delay: '1m' })}`, 'POST',
-        `Fine prevista alle ${oraTesto(endSec * 1000)}. Avviato da Alexa.`).catch(() => {}),
-      sheetFire({ action: 'start', seq, start, prog: p.n, temp: p.t, min: p.m, kwh: p.kwh, litri: p.litri })
-    ]);
+    await sheetFire({ action: 'start', seq, start, prog: p.n, temp: p.t, min: Math.round((endSec * 1000 - start) / 60000), kwh: p.kwh, litri: p.litri });
     // conteggi calcolati sui dati letti prima, aggiungendo questo lavaggio
     const a = archive && Object.assign({}, archive, { lavaggi: archive.lavaggi.concat([{ t: start, prog: p.n, stato: 'avviato' }]) });
 
@@ -157,7 +143,6 @@ const AvviaHandler = {
       const left = pillsLeft(a);
       if (left !== null && left <= (a.soglia || 5)) {
         extra += left === 0 ? ' Attenzione: le pastiglie sono finite!' : ` Attenzione: restano solo ${left} pastiglie.`;
-        await notify('💊 Pastiglie quasi finite', left === 0 ? 'Pastiglie finite: da ricomprare!' : `Restano solo ${left} pastiglie: mettile nella lista della spesa 🛒`, 'shopping_cart');
       }
       const due = [];
       const nb = sinceRefill(a, 'brillantante'), ns = sinceRefill(a, 'sale');
@@ -165,10 +150,9 @@ const AvviaHandler = {
       if (ns !== null && ns >= a.ogniSale) due.push('il sale');
       if (due.length) {
         extra += ` Ricordati di controllare ${due.join(' e ')}.`;
-        await notify('🧂 Controlla la lavastoviglie', `È ora di controllare ${due.join(' e ')}. Quando ricarichi, tocca "Ricaricato" nell'app.`, 'salt');
       }
     }
-    return h.responseBuilder.speak(`Fatto! ${p.voce} avviato. Finisce ${oraVoce(endSec * 1000)}, vi mando la notifica.${extra}`).getResponse();
+    return h.responseBuilder.speak(`Fatto! ${p.voce} avviato. Finisce ${oraVoce(endSec * 1000)} circa.${extra}`).getResponse();
   }
 };
 
@@ -188,13 +172,8 @@ const AnnullaHandler = {
   async handle(h) {
     const cur = await currentCycle().catch(() => null);
     if (!cur || cur.end <= Date.now()) return h.responseBuilder.speak('Non c\'è nessun lavaggio in corso da annullare.').getResponse();
-    await Promise.all([
-      request(`${NTFY}/${TOPIC}/${cur.seq}/delete`).catch(() => {}),
-      request(`${NTFY}/${TOPIC}/${cur.seq}-avvio/delete`).catch(() => {}),
-      publishState({ a: 'cancel', seq: cur.seq }),
-      sheetFire({ action: 'cancel', seq: cur.seq })
-    ]);
-    return h.responseBuilder.speak('Ok, lavaggio annullato. Nessuna notifica partirà.').getResponse();
+    await sheetFire({ action: 'cancel', seq: cur.seq });
+    return h.responseBuilder.speak('Ok, lavaggio annullato.').getResponse();
   }
 };
 

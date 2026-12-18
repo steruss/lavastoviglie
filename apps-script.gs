@@ -3,28 +3,8 @@
 
 const SHEET_ID = '1P-RsyFU-QjZpJEBJfpH_RfMPO0l7K1uO4GaTMULnI4E';
 
-const NTFY_TOPIC = 'lavastoviglie-ste-8ngizkhq';
-
-// ntfy.sh non accetta più invii fatti direttamente da una pagina web:
-// la pagina li passa a questo script, che li inoltra a ntfy (solo per il nostro canale).
-function relayNtfy_(opsJson) {
-  const ops = JSON.parse(opsJson || '[]').slice(0, 6);
-  const reqs = ops.map(o => {
-    const path = String(o.p || '');
-    if (!path.startsWith('/' + NTFY_TOPIC) || /[\s]/.test(path.split('?')[0])) throw new Error('percorso non ammesso');
-    const r = { url: 'https://ntfy.sh' + path, method: o.m === 'GET' ? 'get' : 'post', muteHttpExceptions: true };
-    if (r.method === 'post') { r.payload = String(o.b || ''); r.contentType = 'text/plain; charset=utf-8'; }
-    return r;
-  });
-  return UrlFetchApp.fetchAll(reqs).map(x => x.getResponseCode());
-}
-
 function doGet(e) {
   const p = (e && e.parameter) || {};
-  if (p.action === 'ntfy') {
-    try { return json_({ ok: true, res: relayNtfy_(p.ops) }); }
-    catch (err) { return json_({ ok: false, error: String(err) }); }
-  }
   const ss = SpreadsheetApp.openById(SHEET_ID);
   const lock = LockService.getScriptLock();
   lock.waitLock(15000);
@@ -44,6 +24,9 @@ function doGet(e) {
     } else if (p.action === 'cancel' && p.seq) {
       const i = colValues_(lav, 8).indexOf(p.seq);
       if (i >= 0) lav.getRange(i + 2, 7).setValue('annullato');
+    } else if (p.action === 'done' && p.seq) {
+      const i = colValues_(lav, 8).indexOf(p.seq);
+      if (i >= 0 && lav.getRange(i + 2, 7).getValue() === 'avviato') lav.getRange(i + 2, 7).setValue('svuotato');
     } else if (p.action === 'real' && p.seq) {
       const i = colValues_(lav, 8).indexOf(p.seq);
       if (i >= 0) lav.getRange(i + 2, 10).setValue(Number(p.min));
